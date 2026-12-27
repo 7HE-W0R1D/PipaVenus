@@ -1,0 +1,22 @@
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -9897,6 +9897,19 @@
+ 	if (native_gpu_addon_stage == 5) {
+ 		native_owner_macos_gpu_shader_cache(p, scratch, native_gpu_bundle_system_view == 1);
+ 	}
++	/*
++	 * Video decoder plug-ins of the board, shown next to Apple's in /System/Library/Video/Plug-Ins: the sandbox profiles of the WebKit
++	 * GPU process and of the decoder service read and map plug-ins only there. Without the directory nothing happens.
++	 */
++	{
++		static const char plugins[] = "/Library/Video/UniXNU";
++		vnode_t own = NULLVP;
++		if (!vnode_lookup(plugins, 0, &own, vfs_context_current())) {
++			vnode_put(own);
++			printf("owner Data: video plug-ins over /System/Library/Video/Plug-Ins: %d\n",
++			    native_cryptex_os_bind(p, scratch, plugins, "/System/Library/Video/Plug-Ins", MNT_UNION));
++		}
++	}
+ 	printf("owner Data: GPU addon %d files, %d written, %d same, %d failed (%d); GPUBundles stage %d, status %d, protected %d (%d)\n",
+ 	    native_gpu_addon_files, native_gpu_addon_written, native_gpu_addon_same, native_gpu_addon_failed, native_gpu_addon_error,
+ 	    native_gpu_addon_stage, native_gpu_addon_status, native_gpu_bundle_protected, native_gpu_bundle_protect_error);

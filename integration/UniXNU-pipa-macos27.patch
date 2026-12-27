@@ -1,0 +1,115 @@
+diff --git a/package/GpuProbe.cpp b/package/GpuProbe.cpp
+index 178bb1c..a48591a 100644
+--- a/package/GpuProbe.cpp
++++ b/package/GpuProbe.cpp
+@@ -49,6 +49,7 @@
+ #include <pexpert/pexpert.h>
+ #include <string.h>
+ extern "C" {
++#include "VenusBoard.h"
+ #include "PipaCrumbs.h"
+ #include "GpuPowerBoard.h"
+ #include "A650Gmu.h"
+@@ -2169,6 +2170,30 @@ extern "C" int pipa_rpmh_dump(char *out, unsigned size) {
+     return n;
+ }
+ 
++// For the video codec (PipaVenus.cpp stage 2), thread context: the rails MX and MMCX and its way to memory (Linux sm8250.c: qnm_video0 is
++// in MM3, the way on in MM2). The request replaces the application processor's earlier one, which the display lives on (the firmware's, in
++// the same DRV), so it is the top level and nothing here lowers it again. 0 done; -3 no RSC mapping; -4 a resource is missing; else rpmhSend's.
++extern "C" int pipa_video_votes(void) {
++    if (!gDdrDrv) return -3;
++    static const char *const names[4] = {"mx.lvl", "mmcx.lvl", "MM2", "MM3"};
++    uint32_t addrs[4], datas[4];
++    for (unsigned i = 0; i < 4; ++i) {
++        gpb_cmd_db_entry e;
++        if (gpb_cmd_db_find(gCmdDb, sizeof gCmdDb, names[i], &e) || !e.address) return -4;
++        addrs[i] = e.address;
++        datas[i] = kBcmTop;
++        if (i < 2 && venus_arc_top_index(e.aux, e.aux_bytes, &datas[i])) return -4;
++    }
++    for (unsigned i = 0; i < 4; ++i) {       // one at a time: MX must be up before MMCX
++        unsigned id = 0, polls = 0;
++        uint32_t status[1] = {};
++        const int rc = rpmhSend(&addrs[i], &datas[i], 1, &id, &polls, status);
++        IOLog("PipaVenus: vote %s %05x = %08x: %d after %u polls\n", names[i], addrs[i], datas[i], rc, polls);
++        if (rc) return rc;
++    }
++    return 0;
++}
++
+ // For a sleep (PipaPlatformSleep.cpp), interrupts masked: the DDR and interconnect votes at their lowest non-zero level (one unit
+ // each, ACV off), or back at the top. 0 done; -3 this kernel never voted; else rpmhSendDdr's answer.
+ extern "C" int pipa_sleep_ddr(int low) {
+diff --git a/package/PipaProf.c b/package/PipaProf.c
+index e5ebb76..eee4b86 100644
+--- a/package/PipaProf.c
++++ b/package/PipaProf.c
+@@ -998,6 +998,55 @@ static int camera_frame_sysctl SYSCTL_HANDLER_ARGS
+ }
+ SYSCTL_PROC(_kern, OID_AUTO, pipa_camera_frame, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, camera_frame_sysctl, "S", "");
+ 
++/* The video codec's bring-up (PipaVenus.cpp), one stage at a time while macOS runs, so a fault does not end in a restart loop.
++ * kern.pipa_venus_fw: write the firmware (venus.mbn, once per startup; it is never part of a kernel or an image). */
++extern int pipa_venus_run(uint32_t stage) __attribute__((weak_import));
++extern void pipa_venus_set_firmware(const uint8_t *data, size_t size) __attribute__((weak_import));
++extern char native_venus_rows[4][120] __attribute__((weak_import));
++static volatile uint32_t venus_busy;
++static uint32_t venus_fw_bytes;
++static int venus_sysctl SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2)
++    if (!&pipa_venus_run || !&native_venus_rows[0]) return ENOTSUP;
++    char text[600];
++    int n = snprintf(text, sizeof text, "firmware %u bytes", venus_fw_bytes);
++    for (unsigned i = 0; i < 4 && n > 0 && (size_t)n < sizeof text; ++i)
++        if (native_venus_rows[i][0]) n += snprintf(text + n, sizeof text - (size_t)n, " | %.119s", native_venus_rows[i]);
++    const int error = sysctl_handle_string(oidp, text, sizeof text, req);
++    if (error || !req->newptr) return error;
++    if (!kauth_cred_issuser(kauth_cred_get())) return EPERM;
++    if (text[0] < '1' || text[0] > '4' || text[1]) return EINVAL;
++    if (!OSCompareAndSwap(0, 1, &venus_busy)) return EBUSY;
++    const int rc = pipa_venus_run((uint32_t)(text[0] - '0'));
++    venus_busy = 0;
++    return rc ? EIO : 0;                 /* the reason is in the text */
++}
++SYSCTL_PROC(_kern, OID_AUTO, pipa_venus, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, venus_sysctl, "A", "");
++static int venus_fw_sysctl SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++    if (!&pipa_venus_set_firmware) return ENOTSUP;
++    if (!req->newptr) return SYSCTL_OUT(req, &venus_fw_bytes, sizeof venus_fw_bytes);
++    if (!kauth_cred_issuser(kauth_cred_get())) return EPERM;
++    const size_t bytes = req->newlen;
++    if (bytes < 4096 || bytes > 5u * 1024 * 1024) return EINVAL;
++    if (!OSCompareAndSwap(0, 1, &venus_busy)) return EBUSY;
++    int error = venus_fw_bytes ? EEXIST : 0;
++    uint8_t *data = error ? NULL : IOMallocData(bytes);
++    if (!error && !data) error = ENOMEM;
++    if (!error) error = SYSCTL_IN(req, data, bytes);
++    if (!error) {
++        pipa_venus_set_firmware(data, bytes);     /* kept: stage 3 reads it */
++        venus_fw_bytes = (uint32_t)bytes;
++    } else if (data) {
++        IOFreeData(data, bytes);
++    }
++    venus_busy = 0;
++    return error;
++}
++SYSCTL_PROC(_kern, OID_AUTO, pipa_venus_fw, CTLTYPE_OPAQUE | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, venus_fw_sysctl, "S,pipa_venus_fw", "video codec firmware");
++
+ /* BootRamoops.c's second copy of the log with the hardware marks: the previous boot's and this one's (tools/crumbs/crumbs.py). */
+ extern uint64_t pipa_keep_read(int which, void *to);
+ extern volatile uint32_t pipa_crumbs_off;
+diff --git a/patches/xnu-12377/series b/patches/xnu-12377/series
+index 08b0fbb..04b89de 100644
+--- a/patches/xnu-12377/series
++++ b/patches/xnu-12377/series
+@@ -21,6 +21,7 @@
+ 17-swpac-anonymous-pages.patch
+ 18-pipa-psci-idle.patch
+ 19-pipa-bt-h4-pacfix-swpac.patch
++20-pipa-video-plugin-overlay.patch
+ 21-root-volume-display-name.patch
+ 22-pipa-core-pull.patch
+ 23-compressor-free-reserve-4k.patch
